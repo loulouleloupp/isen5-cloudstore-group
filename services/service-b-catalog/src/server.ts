@@ -2,7 +2,7 @@ import './instrumentation';
 import pino from 'pino';
 import * as client from 'prom-client';
 import { trace, context } from '@opentelemetry/api';
-import express, { Request, Response } from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import { randomUUID } from 'node:crypto';
 import cors from 'cors';
 
@@ -52,8 +52,7 @@ const products: Product[] = [
   },
 ];
 const reservations = new Map<string, ReservationItem[]>();
-app.use(cors());
-app.use(express.json());
+
 
 const logger = pino({
   name: 'service-b-catalog',
@@ -86,7 +85,7 @@ const httpRequestDuration = new client.Histogram<string>({
 });
 
 // Operational health probe
-app.get('/healthz', (_req: Request, res: Response) => {
+app.get(['/healthz', '/health'], (_req: Request, res: Response) => {
   res.status(200).json({
     status: 'ok',
     service: SERVICE_NAME,
@@ -122,7 +121,14 @@ app.use((req: Request, res: Response, next) => {
     const duration =
       Number(process.hrtime.bigint() - start) / 1e9;
 
-    const route = req.route?.path ?? 'unmatched';
+    const knownRoutes = [
+      '/products',
+      '/inventory/reserve',
+      '/inventory/release'
+    ];
+
+    const route = req.route?.path ??
+  (knownRoutes.includes(req.path) ? req.path : 'unmatched');
 
     const labels = {
       method: req.method,
@@ -135,22 +141,32 @@ app.use((req: Request, res: Response, next) => {
       : undefined;
     httpRequestsTotal.inc({ labels, value: 1, exemplarLabels });
     httpRequestDuration.observe({ labels, value: duration, exemplarLabels });
-    const fields = { ...labels, duration_seconds: duration, ...exemplarLabels };
-    if (res.statusCode >= 500) logger.error(fields, 'HTTP request completed');
-    else logger.info(fields, 'HTTP request completed');
+    const fields = {
+      ...labels,
+      duration_seconds: duration,
+      ...exemplarLabels,
+      reason: res.locals.errorReason,
+    };
+   if (res.statusCode >= 500) {
+      logger.error(fields, 'HTTP request failed');
+    } else if (res.statusCode >= 400) {
+      logger.warn(fields, 'HTTP request rejected');
+    } else {
+      logger.info(fields, 'HTTP request completed');
+}
   });
 
   next();
 });
-
+app.use(cors());
+app.use(express.json());
 // ==========================================
-// Service Endpoints (Skeleton - Unimplemented)
+// Service Endpoints
 // ==========================================
 
 /**
  * GET /products
  * Purpose: Returns product list with stock counts.
- * Skeleton: Returns 501 Not Implemented.
  */
 app.get('/products', (_req: Request, res: Response<Product[] | ErrorResponse>) => {
   // TODO [Before day 2]:
@@ -165,80 +181,137 @@ app.get('/products', (_req: Request, res: Response<Product[] | ErrorResponse>) =
 
 });
 
+
 /**
  * POST /inventory/reserve
  * Purpose: Locks requested items in stock.
- * Skeleton: Returns 501 Not Implemented.
  */
 app.post(
   '/inventory/reserve',
-  (req: Request<{}, {}, ReserveRequest>, res: Response<ReserveResponse | ErrorResponse>) => {
-    // TODO [Before day 2]:
-    
-    // 1. Validate requested items and stock availability.
-    const items = req.body?.items;
+  (
+    req: Request<{}, {}, ReserveRequest>,
+    res: Response<ReserveResponse | ErrorResponse>
+  ) => {
+    trace.getTracer(SERVICE_NAME).startActiveSpan(
+      'inventory.reserve',
+      span => {
+        try {
+          const items = req.body?.items;
 
-    if (!Array.isArray(items) || items.length === 0 ||
-        items.some(item =>
-          !item ||
-          typeof item.product_id !== 'string' ||
-          !Number.isInteger(item.quantity) ||
-          item.quantity <= 0
-        )) {
-      res.status(400).json({
-        error: 'Bad Request',
-        message: 'Invalid items',
-        status_code: 400
-      });
-      return;
-    }
+          span.setAttribute(
+            'inventory.item_count',
+            Array.isArray(items) ? items.length : 0
+          );
 
-    const requested = new Map<string, number>();
+          // Validate requested items
+          if (
+            !Array.isArray(items) ||
+            items.length === 0 ||
+            items.some(item =>
+              !item ||
+              typeof item.product_id !== 'string' ||
+              !Number.isSafeInteger(item.quantity) ||
+              item.quantity <= 0
+            )
+          ) {
+            res.locals.errorReason = 'invalid_items';
 
-    for (const item of items) {
-      requested.set(
-        item.product_id,
-        (requested.get(item.product_id) ?? 0) + item.quantity
-      );
-    }
+            res.status(400).json({
+              error: 'Bad Request',
+              message: 'Invalid items',
+              status_code: 400
+            });
+            return;
+          }
 
-    for (const [productId, quantity] of requested) {
-      const product = products.find(p => p.id === productId);
+          // Aggregate quantities by product
+          const requested = new Map<string, number>();
 
-      if (!product || product.stock < quantity) {
-        res.status(409).json({
-          error: 'Conflict',
-          message: 'Insufficient stock',
-          status_code: 409
-        });
-        return;
+          for (const item of items) {
+            requested.set(
+              item.product_id,
+              (requested.get(item.product_id) ?? 0)
+                + item.quantity
+            );
+          }
+
+          // Validate all products before modifying stock
+          for (const [productId, quantity] of requested) {
+            if (!Number.isSafeInteger(quantity)) {
+              res.locals.errorReason = 'invalid_total_quantity';
+
+              res.status(400).json({
+                error: 'Bad Request',
+                message: 'Invalid total quantity',
+                status_code: 400
+              });
+              return;
+            }
+
+            const product = products.find(
+              p => p.id === productId
+            );
+
+            if (!product) {
+              res.locals.errorReason = 'product_not_found';
+
+              res.status(404).json({
+                error: 'Not Found',
+                message: 'Product not found',
+                status_code: 404
+              });
+              return;
+            }
+
+            if (product.stock < quantity) {
+              res.locals.errorReason = 'insufficient_stock';
+
+              res.status(409).json({
+                error: 'Conflict',
+                message: 'Insufficient stock',
+                status_code: 409
+              });
+              return;
+            }
+          }
+
+          // Reserve stock
+          for (const [productId, quantity] of requested) {
+            const product = products.find(
+              p => p.id === productId
+            )!;
+
+            product.stock -= quantity;
+          }
+
+          const reservationId = randomUUID();
+          reservations.set(reservationId, items);
+
+          res.status(200).json({
+            reservation_id: reservationId,
+            status: 'reserved'
+          });
+
+        } finally {
+          span.setAttribute(
+            'inventory.status_code',
+            res.statusCode
+          );
+
+          if (res.locals.errorReason) {
+            span.setAttribute(
+              'inventory.rejection_reason',
+              res.locals.errorReason
+            );
+          }
+
+          span.end();
+        }
       }
-      if (!Number.isSafeInteger(quantity)) {
-        res.status(400).json({
-          error: 'Bad Request',
-          message: 'Invalid total quantity',
-          status_code: 400
-        });
-        return;
-      }
-    }  
-
-    // 2. Atomically acquire lock / reserve items in stock.
-    for (const [productId, quantity] of requested) {
-      const product = products.find(p => p.id === productId)!;
-      product.stock -= quantity;
-    }
-
-    const reservationId = randomUUID();
-    reservations.set(reservationId, items);
-
-    // 3. Return 200 OK with reservation_id or 409 Conflict if stock is insufficient.
-    res.status(200).json({
-      reservation_id: reservationId,
-      status: 'reserved'
-    });
+    );
   }
 );
+
 
 /**
  * POST /inventory/release
@@ -254,6 +327,7 @@ app.post(
     const items = reservations.get(reservationId);
 
     if (!items) {
+      res.locals.errorReason = 'reservation_not_found';
       res.status(404).json({
         error: 'Not Found',
         message: 'Reservation not found',
@@ -280,6 +354,59 @@ app.post(
     });
   }
 );
+
+// Unknown route handler
+app.use((_req: Request, res: Response) => {
+  res.locals.errorReason = 'route_not_found';
+
+  res.status(404).json({
+    error: 'Not Found',
+    message: 'Route not found',
+    status_code: 404
+  });
+});
+
+// Global error handler
+app.use((
+  err: any,
+  _req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  if (err.type === 'entity.parse.failed') {
+    res.locals.errorReason = 'malformed_json';
+
+    res.status(400).json({
+      error: 'Bad Request',
+      message: 'Malformed JSON body',
+      status_code: 400
+    });
+    return;
+  }
+
+  if (err.type === 'entity.too.large') {
+    res.locals.errorReason = 'payload_too_large';
+
+    res.status(413).json({
+      error: 'Payload Too Large',
+      message: 'Request body too large',
+      status_code: 413
+    });
+    return;
+  }
+
+  res.locals.errorReason = 'internal_error';
+
+  res.status(500).json({
+    error: 'Internal Server Error',
+    message: 'An unexpected error occurred',
+    status_code: 500
+  });
+});
 
 app.listen(PORT, '0.0.0.0', () => {
   logger.info({ port: PORT }, 'Service listening');
