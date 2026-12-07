@@ -20,8 +20,7 @@
           },
           "annotations": {
             "summary": "{{ $labels.job }} cannot be scraped by Prometheus",
-            "description": "Check: docker compose ps / docker compose logs --tail=50 <service>. Causes: crash, wrong port, broken /metrics.",
-            "__dashboardUid__": "cloudstore-squad"
+            "description": "Check: docker compose ps / docker compose logs --tail=50 <service>. Causes: crash, wrong port, broken /metrics."
           },
           "data": [
             {
@@ -91,8 +90,7 @@
           },
           "annotations": {
             "summary": "{{ $labels.job }} returns more than 5 % of 5xx",
-            "description": "Open the red span in Jaeger, then the Loki logs of the same trace_id.",
-            "__dashboardUid__": "cloudstore-squad"
+            "description": "Open the red span in Jaeger, then the Loki logs of the same trace_id."
           },
           "data": [
             {
@@ -162,8 +160,7 @@
           },
           "annotations": {
             "summary": "{{ $labels.job }} p95 latency above 500 ms",
-            "description": "Look for the longest span in the Jaeger waterfall (injected delay, slow downstream).",
-            "__dashboardUid__": "cloudstore-squad"
+            "description": "Look for the longest span in the Jaeger waterfall (injected delay, slow downstream)."
           },
           "data": [
             {
@@ -233,8 +230,7 @@
           },
           "annotations": {
             "summary": "Checkout error budget burning more than 6x too fast",
-            "description": "Target 99.9 % of checkouts without 5xx. Since C reports downstream failures as 502/504, the failing service is in the trace.",
-            "__dashboardUid__": "cloudstore-squad"
+            "description": "Target 99.9 % of checkouts without 5xx. Since C reports downstream failures as 502/504, the failing service is in the trace."
           },
           "data": [
             {
