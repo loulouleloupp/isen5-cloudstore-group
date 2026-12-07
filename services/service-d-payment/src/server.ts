@@ -16,7 +16,7 @@ app.use(cors());
 app.use(express.json());
 
 // Operational health probe
-app.get('/healthz', (_req: Request, res: Response) => {
+app.get(['/health', '/healthz'], (_req: Request, res: Response) => {
   res.status(200).json({
     status: 'ok',
     service: SERVICE_NAME,

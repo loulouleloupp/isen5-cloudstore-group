@@ -1,0 +1,6 @@
+# Use with the root Compose file and its existing Collector/Loki pipeline.
+# Do not combine with compose.observability.yaml (which ships stdout via Alloy).
+services:
+  service-d:
+    environment:
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://otel-collector:4318/v1/logs
