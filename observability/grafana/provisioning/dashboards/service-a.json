@@ -266,7 +266,8 @@
                 "value": 80
               }
             ]
-          }
+          },
+          "unit": "percentunit"
         },
         "overrides": []
       },
@@ -296,14 +297,14 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "nodejs_eventloop_lag_seconds{job=\"service-a-auth\"}",
+          "expr": "nodejs_eventloop_utilization{job=\"service-a-auth\"}",
           "instant": false,
           "legendFormat": "__auto",
           "range": true,
           "refId": "Saturation : retard de la boucle d’événements"
         }
       ],
-      "title": "Saturation : retard de la boucle d’événements\t",
+      "title": "Saturation : utilisation de la boucle d’événements\t",
       "type": "timeseries"
     },
     {
@@ -735,7 +736,7 @@
   },
   "timepicker": {},
   "timezone": "browser",
-  "title": "New dashboard",
+  "title": "Service A - Auth (RED, USE & Logs)",
   "uid": "fg143evrocphce",
   "version": 3,
   "weekStart": ""

@@ -11,6 +11,15 @@ const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 8083;
 const SERVICE_NAME = 'service-c-order';
 const otelLogger = logs.getLogger(SERVICE_NAME);
+// Max time to wait for a downstream service, so an injected latency cannot block the checkout forever
+const DOWNSTREAM_TIMEOUT_MS = process.env.DOWNSTREAM_TIMEOUT_MS ? parseInt(process.env.DOWNSTREAM_TIMEOUT_MS, 10) : 3000;
+
+// Saga log: goes to Loki through OpenTelemetry (with the active trace_id) and to stdout for docker logs
+function logEvent(level: 'INFO' | 'WARN' | 'ERROR', message: string, attributes: Record<string, string | number> = {}) {
+  const severityNumber = level === 'ERROR' ? SeverityNumber.ERROR : level === 'WARN' ? SeverityNumber.WARN : SeverityNumber.INFO;
+  otelLogger.emit({ severityNumber, severityText: level, body: message, attributes });
+  if (level !== 'INFO') console.error(`[${SERVICE_NAME}] ${level} ${message}`, attributes);
+}
 
 client.collectDefaultMetrics();
 
@@ -24,7 +33,8 @@ const httpRequestDuration = new client.Histogram({
   name: 'http_request_duration_seconds',
   help: 'HTTP request duration in seconds',
   labelNames: ['method', 'route', 'status_code'],
-  buckets: [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1],
+  // Up to 10 s so an injected latency is still visible in the p95 (not capped at 1 s)
+  buckets: [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10],
 });
 
 function httpJson(
@@ -70,6 +80,9 @@ function httpJson(
       }
     );
 
+    req.setTimeout(DOWNSTREAM_TIMEOUT_MS, () => {
+      req.destroy(Object.assign(new Error(`Timeout after ${DOWNSTREAM_TIMEOUT_MS} ms calling ${urlStr}`), { code: 'ETIMEDOUT' }));
+    });
     req.on('error', reject);
     if (payload) req.write(payload);
     req.end();
@@ -91,12 +104,14 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     httpRequestsTotal.inc(labels);
     end(labels);
 
+    const severityText = res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARN' : 'INFO';
     otelLogger.emit({
-      severityNumber: res.statusCode >= 500 ? SeverityNumber.ERROR : SeverityNumber.INFO,
-      severityText: res.statusCode >= 500 ? 'ERROR' : 'INFO',
+      severityNumber: res.statusCode >= 500 ? SeverityNumber.ERROR : res.statusCode >= 400 ? SeverityNumber.WARN : SeverityNumber.INFO,
+      severityText,
       body: `HTTP ${req.method} ${req.originalUrl} finished with status ${res.statusCode}`,
       attributes: {
         'http.method': req.method,
+        'http.route': labels.route,
         'http.status_code': res.statusCode,
         'http.target': req.originalUrl,
       },
@@ -189,6 +204,16 @@ app.post(
       });
 
       if (!authRes.ok) {
+        // A 5xx from Service A is a technical failure, not a bad credential: report it as 502
+        if (authRes.status >= 500) {
+          logEvent('ERROR', 'Auth service failed', { 'downstream.service': 'service-a-auth', 'downstream.status_code': authRes.status });
+          return res.status(502).json({
+            error: 'Bad Gateway',
+            message: 'Auth service unavailable',
+            status_code: 502,
+          });
+        }
+        logEvent('WARN', 'User authentication failed', { 'downstream.status_code': authRes.status });
         return res.status(401).json({
           error: 'Unauthorized',
           message: 'User authentication failed',
@@ -200,6 +225,7 @@ app.post(
       const catalogRes = await httpJson(`${CATALOG_SERVICE_URL}/products`);
 
       if (!catalogRes.ok || !Array.isArray(catalogRes.data)) {
+        logEvent('ERROR', 'Catalog product list failed', { 'downstream.service': 'service-b-catalog', 'downstream.status_code': catalogRes.status });
         return res.status(502).json({
           error: 'Bad Gateway',
           message: 'Cannot get product prices',
@@ -244,6 +270,15 @@ app.post(
       });
 
       if (!inventoryRes.ok) {
+        if (inventoryRes.status >= 500) {
+          logEvent('ERROR', 'Inventory reservation failed', { 'downstream.service': 'service-b-catalog', 'downstream.status_code': inventoryRes.status });
+          return res.status(502).json({
+            error: 'Bad Gateway',
+            message: 'Catalog service unavailable',
+            status_code: 502,
+          });
+        }
+        logEvent('WARN', 'Inventory reservation refused', { 'downstream.status_code': inventoryRes.status });
         return res.status(409).json({
           error: 'Conflict',
           message: 'Inventory reservation failed',
@@ -282,12 +317,22 @@ app.post(
           });
 
           if (!releaseRes.ok) {
-            console.error(`[${SERVICE_NAME}] Inventory release failed: HTTP ${releaseRes.status}`);
+            logEvent('ERROR', 'Compensation failed: inventory release', { 'downstream.status_code': releaseRes.status });
           }
-        } catch (compError) {
-          console.error(`[${SERVICE_NAME}] Error during inventory release:`, compError);
+        } catch (compError: any) {
+          logEvent('ERROR', 'Compensation failed: inventory release error', { 'error.message': String(compError?.message) });
         }
 
+        // A 5xx from Service D is a technical failure, not a declined payment: report it as 502
+        if (paymentRes.status >= 500) {
+          logEvent('ERROR', 'Payment service failed', { 'downstream.service': 'service-d-payment', 'downstream.status_code': paymentRes.status });
+          return res.status(502).json({
+            error: 'Bad Gateway',
+            message: 'Payment service unavailable',
+            status_code: 502,
+          });
+        }
+        logEvent('WARN', 'Payment declined', { 'downstream.status_code': paymentRes.status });
         return res.status(402).json({
           error: 'Payment Required',
           message: 'Payment processing failed',
@@ -295,6 +340,8 @@ app.post(
         });
       }
 
+      // order_id and total go in logs (never in metric labels): a wrong total is visible here
+      logEvent('INFO', 'Checkout confirmed', { 'order.id': orderId, 'order.total_cents': totalCents });
       return res.status(201).json({
         order_id: orderId,
         status: 'CONFIRMED',
@@ -304,7 +351,11 @@ app.post(
         message: 'Order created and payment processed successfully',
       });
     } catch (err: any) {
-      console.error(`[${SERVICE_NAME}] Checkout saga encountered an internal error:`, err);
+      const timedOut = err?.code === 'ETIMEDOUT';
+      logEvent('ERROR', timedOut ? 'Downstream timeout during checkout' : 'Checkout saga internal error', {
+        'error.message': String(err?.message),
+        'error.code': String(err?.code ?? 'unknown'),
+      });
 
       if (reservationId) {
         try {
@@ -314,13 +365,28 @@ app.post(
           });
 
           if (!releaseRes.ok) {
-            console.error(`[${SERVICE_NAME}] Secondary compensation failed: HTTP ${releaseRes.status}`);
+            logEvent('ERROR', 'Secondary compensation failed', { 'downstream.status_code': releaseRes.status });
           }
-        } catch (releaseError) {
-          console.error(`[${SERVICE_NAME}] Secondary compensation failure:`, releaseError);
+        } catch (releaseError: any) {
+          logEvent('ERROR', 'Secondary compensation error', { 'error.message': String(releaseError?.message) });
         }
       }
 
+      // Downstream container down or unreachable (DNS, refused, reset): technical failure of a dependency
+      if (['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET'].includes(err?.code)) {
+        return res.status(502).json({
+          error: 'Bad Gateway',
+          message: 'A downstream service is unreachable',
+          status_code: 502,
+        });
+      }
+      if (timedOut) {
+        return res.status(504).json({
+          error: 'Gateway Timeout',
+          message: 'A downstream service did not answer in time',
+          status_code: 504,
+        });
+      }
       return res.status(500).json({
         error: 'Internal Server Error',
         message: 'An unexpected error occurred during the checkout process',

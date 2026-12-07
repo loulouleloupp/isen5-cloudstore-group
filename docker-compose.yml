@@ -77,6 +77,8 @@ services:
       - PORT=8084
       - NODE_ENV=production
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+      # Service D only exports its logs when this OTLP HTTP endpoint is set (otherwise nothing reaches Loki)
+      - OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://otel-collector:4318/v1/logs
     networks:
       - cloudstore-net
     healthcheck:
@@ -106,6 +108,11 @@ services:
   prometheus:
     image: prom/prometheus:v2.54.0
     container_name: cloudstore-prometheus
+    # exemplar-storage keeps the trace_id exemplars so Grafana can jump from a metric point to the Jaeger trace
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --enable-feature=exemplar-storage
     volumes:
       - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
