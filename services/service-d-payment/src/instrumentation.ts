@@ -6,12 +6,14 @@ import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-grpc';
 import { resourceFromAttributes } from '@opentelemetry/resources';
 import { BatchSpanProcessor, SimpleSpanProcessor, SpanExporter } from '@opentelemetry/sdk-trace-base';
 import { diag, DiagLogLevel } from '@opentelemetry/api';
-import { log } from './logger';
+import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
+import { BatchLogRecordProcessor } from '@opentelemetry/sdk-logs';
+import { logToStdout } from './logger';
 
 // Sanitized diagnostics: exporter errors must never expose headers or secrets.
 diag.setLogger({
-  error: () => log('error', 'OpenTelemetry technical error (telemetry export may be unavailable).'),
-  warn: () => log('warn', 'OpenTelemetry warning.'),
+  error: () => logToStdout('error', 'OpenTelemetry technical error (telemetry export may be unavailable).'),
+  warn: () => logToStdout('warn', 'OpenTelemetry warning.'),
   info: () => {}, debug: () => {}, verbose: () => {},
 }, DiagLogLevel.WARN);
 
@@ -40,9 +42,15 @@ const localExporter: SpanExporter = {
 const endpoint = process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
   || process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
 const useCollector = Boolean(endpoint) && process.env.OTEL_TRACES_EXPORTER !== 'console';
+// Require a signal-specific HTTP endpoint. The shared base endpoint uses gRPC.
+const logsEndpoint = process.env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT;
 export const telemetry = new NodeSDK({
   resource: resourceFromAttributes({ 'service.name': 'service-d-payment' }),
-  logRecordProcessors: [],
+  logRecordProcessors: logsEndpoint && process.env.OTEL_LOGS_EXPORTER !== 'none'
+    ? [new BatchLogRecordProcessor({
+      exporter: new OTLPLogExporter({ url: logsEndpoint, timeoutMillis: 1000 }),
+      scheduledDelayMillis: 1000, exportTimeoutMillis: 2000, maxQueueSize: 1024, maxExportBatchSize: 128,
+    })] : [],
   // Metrics are exclusively exposed by prom-client on /metrics. An omitted option
   // enables SDK defaults: periodic OTLP HTTP/protobuf exports to the gRPC endpoint.
   metricReaders: [],

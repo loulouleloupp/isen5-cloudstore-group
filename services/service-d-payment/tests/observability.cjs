@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const path = require('node:path');
+const { createServer } = require('node:http');
 const base = 'http://127.0.0.1:8084';
 const traceId = '1234567890abcdef1234567890abcdef';
 const parentId = 'abcdef1234567890';
@@ -25,7 +26,7 @@ async function run(env, test) {
   const child = spawn(process.execPath, ['dist/server.js'], {
     cwd: path.resolve(__dirname, '..'),
     env: { ...process.env, PORT: '8084', OTEL_EXPORTER_OTLP_ENDPOINT: '',
-      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: '', OTEL_TRACES_EXPORTER: 'console',
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: '', OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: '', OTEL_TRACES_EXPORTER: 'console',
       OTEL_PROPAGATORS: 'tracecontext,baggage', PAYMENT_SIMULATION_RESULT: 'success', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -75,7 +76,12 @@ function count(text, code, expected) {
     const sum = text.match(/http_request_duration_seconds_sum\{method="POST",route="\/payments\/charge",status_code="200"\} ([\d.e+-]+)/);
     assert.ok(Number(sum?.[1]) >= 0.14);
     assert.match(text, /http_request_duration_seconds_bucket\{[^\n]*le="\+Inf"[^\n]*\} 2/);
-    assert.equal(await metrics(), text, 'Scrapes must not change metrics');
+    assert.match(text, /^process_cpu_seconds_total /m);
+    assert.match(text, /^process_resident_memory_bytes /m);
+    assert.match(text, /http_request_duration_seconds_bucket\{[^\n]*le="0\.2"/);
+    const httpMetrics = (sample) => sample.split('\n').filter((line) => line.startsWith('http_'));
+    assert.deepEqual(httpMetrics(await metrics()), httpMetrics(text), 'Scrapes must not change HTTP metrics');
+    assert.equal((await fetch(`${base}/health`)).status, 200);
     await fetch(`${base}/unknown/PRIVATE-1`);
     await fetch(`${base}/unknown/PRIVATE-2`);
     const unmatched = await metrics();
@@ -133,7 +139,46 @@ function count(text, code, expected) {
     assert.equal(logs.filter((entry) => entry.name === 'payment.psp.simulate').length, 1);
     console.log('PASS declined payment metrics, logs, spans and idempotence');
   });
-  await run({ OTEL_TRACES_EXPORTER: 'otlp', OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:1' }, async () => {
+  const batches = [];
+  const receiver = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    batches.push({ path: req.url, body: JSON.parse(body) });
+    res.setHeader('Content-Type', 'application/json');
+    res.end('{}');
+  });
+  receiver.listen(0, '127.0.0.1');
+  await once(receiver, 'listening');
+  try {
+    const endpoint = 'http://127.0.0.1:' + receiver.address().port + '/v1/logs';
+    await run({ OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: endpoint, OTEL_LOGS_EXPORTER: 'otlp' }, async (logs) => {
+      assert.equal((await charge(payload, true)).status, 200);
+      const deadline = Date.now() + 5000;
+      let sent = [];
+      while (!sent.some((record) => JSON.parse(record.body.stringValue).message === 'Payment succeeded.')
+          && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        sent = batches.flatMap(({ body }) =>
+          body.resourceLogs.flatMap((resource) => {
+            assert.ok(resource.resource.attributes.some((attribute) =>
+              attribute.key === 'service.name' && attribute.value.stringValue === 'service-d-payment'));
+            return resource.scopeLogs.flatMap((scope) => scope.logRecords);
+          }));
+      }
+      assert.ok(batches.every((batch) => batch.path === '/v1/logs'));
+      const succeeded = sent.filter((record) => JSON.parse(record.body.stringValue).message === 'Payment succeeded.');
+      assert.equal(succeeded.length, 1);
+      const stdout = logs.find((entry) => entry.message === 'Payment succeeded.');
+      assert.deepEqual(JSON.parse(succeeded[0].body.stringValue), stdout);
+      assert.equal(succeeded[0].traceId, traceId);
+      assert.equal(succeeded[0].spanId, stdout.span_id);
+      console.log('PASS OTLP log delivery, correlation and one exported record');
+    });
+  } finally {
+    await new Promise((resolve, reject) => receiver.close((error) => error ? reject(error) : resolve()));
+  }
+  await run({ OTEL_TRACES_EXPORTER: 'otlp', OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:1',
+    OTEL_LOGS_EXPORTER: 'otlp', OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'http://127.0.0.1:1/v1/logs' }, async () => {
     assert.equal((await charge(payload)).status, 200);
     await new Promise((resolve) => setTimeout(resolve, 2500));
     assert.equal((await fetch(`${base}/healthz`)).status, 200);

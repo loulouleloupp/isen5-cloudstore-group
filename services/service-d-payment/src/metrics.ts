@@ -1,7 +1,8 @@
 import type { Request, Response, NextFunction } from 'express';
-import { Counter, Histogram, Registry } from 'prom-client';
+import { collectDefaultMetrics, Counter, Histogram, Registry } from 'prom-client';
 
 export const registry = new Registry();
+collectDefaultMetrics({ register: registry });
 const labels = ['method', 'route', 'status_code'] as const;
 const requests = new Counter({
   name: 'http_requests_total', help: 'Completed HTTP requests.',
@@ -10,7 +11,7 @@ const requests = new Counter({
 const durations = new Histogram({
   name: 'http_request_duration_seconds', help: 'HTTP request duration in seconds.',
   labelNames: labels, registers: [registry],
-  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.25, 0.5, 1, 2, 5],
+  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.5, 1, 2, 5],
 });
 
 export function observeHttp(req: Request, res: Response, next: NextFunction): void {
