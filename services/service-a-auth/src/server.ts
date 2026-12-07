@@ -29,7 +29,8 @@ const httpRequestsTotal = meter.createCounter('http_requests', {
 const httpRequestDuration = meter.createHistogram('http_request_duration_seconds', {
   description: 'HTTP request duration in seconds',
   unit: 's',
-  advice: { explicitBucketBoundaries: [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1] },
+  // Buckets go up to 10 s so a large injected latency is still measured (not capped at 1 s)
+  advice: { explicitBucketBoundaries: [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10] },
 });
 
 // Measures every request for the RED metrics, and writes one JSON log line per request
