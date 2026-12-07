@@ -113,7 +113,7 @@ const PAYMENT_SERVICE_URL = process.env.PAYMENT_SERVICE_URL || 'http://service-d
 app.use(cors());
 app.use(express.json());
 
-app.get('/health', (_req: Request, res: Response) => {
+app.get('/healthz', (_req: Request, res: Response) => {
   res.status(200).json({
     status: 'ok',
     service: SERVICE_NAME,
