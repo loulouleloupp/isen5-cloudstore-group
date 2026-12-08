@@ -278,7 +278,7 @@ app.post(
           // Reserve stock
           for (const [productId, quantity] of requested) {
             const product = products.find(
-              p => p.id === productId.toLowerCase()
+              p => p.id === productId
             )!;
 
             product.stock -= quantity;
